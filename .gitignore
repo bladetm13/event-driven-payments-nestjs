@@ -1,0 +1,21 @@
+# Dependencies of the root tools project (Prettier, OpenSpec)
+node_modules/
+/.yarn/*
+!/.yarn/patches/
+!/.yarn/releases/
+
+# Local environment
+# Personal values and secrets, in any folder
+.env*.local
+
+# Agent factory scratch files (review diffs, run state)
+/.factory/
+
+# Editors and tools
+/.idea/
+/.vscode/
+/.claude/settings.local.json
+/.mcp.json
+
+# Edge certificates (docker/edge/05-cert.sh): a private key, made per machine.
+/var/

@@ -1,0 +1,7 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  // Generated shadcn code: added whole, so some of its exports stay unused.
+  "ignore": ["src/shadcn/**"],
+  // The generated MSW mocks import it. knip skips src/api/generated/: it is gitignored.
+  "ignoreDependencies": ["@faker-js/faker"],
+}

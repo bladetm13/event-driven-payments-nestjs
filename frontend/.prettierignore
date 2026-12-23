@@ -1,0 +1,7 @@
+yarn.lock
+.yarn/
+dist/
+test-results/
+playwright-report/
+src/api/generated/
+src/shadcn/

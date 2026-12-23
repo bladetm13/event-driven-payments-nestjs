@@ -1,0 +1,65 @@
+# Rendered at start by the nginx image: only EDGE_* variables are replaced (NGINX_ENVSUBST_FILTER).
+# Every vhost answers on :80 and :443, so URLs stay http:// until the app switches to https://.
+
+# Docker DNS: an upstream is resolved per request, so the edge starts even when a service is down.
+resolver 127.0.0.11 valid=10s ipv6=off;
+
+map $http_upgrade $connection_upgrade {
+  default upgrade;
+  '' close;
+}
+
+ssl_certificate /etc/nginx/certs/edge.crt;
+ssl_certificate_key /etc/nginx/certs/edge.key;
+
+# Unknown host names get no answer. The healthcheck asks this server.
+server {
+  listen 80 default_server;
+  listen 443 ssl default_server;
+  location = /edge-health {
+    return 200 "ok\n";
+  }
+  location / {
+    return 444;
+  }
+}
+
+# The app: the Vite dev server, which also forwards /api, /health, /api-doc and /openapi.json to
+# the backend (frontend/vite.config.ts). So the paths of the backend are listed in one place.
+server {
+  listen 80;
+  listen 443 ssl;
+  server_name ${EDGE_DOMAIN};
+  location / {
+    set $upstream http://frontend:5173;
+    proxy_pass $upstream;
+    include /etc/nginx/proxy-headers.conf;
+    # Vite answers only host names it knows (server.allowedHosts); the browser's one stays in
+    # X-Forwarded-Host. The HMR websocket goes through the Upgrade headers of proxy-headers.conf.
+    proxy_set_header Host frontend;
+  }
+}
+
+server {
+  listen 80;
+  listen 443 ssl;
+  server_name mail.${EDGE_DOMAIN};
+  location / {
+    set $upstream http://mailpit:8025;
+    proxy_pass $upstream;
+    include /etc/nginx/proxy-headers.conf;
+    proxy_set_header Host $host;
+  }
+}
+
+server {
+  listen 80;
+  listen 443 ssl;
+  server_name db.${EDGE_DOMAIN};
+  location / {
+    set $upstream http://adminer:8080;
+    proxy_pass $upstream;
+    include /etc/nginx/proxy-headers.conf;
+    proxy_set_header Host $host;
+  }
+}

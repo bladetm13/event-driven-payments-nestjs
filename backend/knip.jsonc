@@ -1,0 +1,7 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  // Entry points that knip cannot see: scripts/dev.sh starts src/server.ts, CI runs the scripts.
+  "entry": ["src/server.ts", "scripts/*.mjs"],
+  // pino loads it by name as a transport (src/shared/logger.ts), not through an import.
+  "ignoreDependencies": ["pino-pretty"],
+}

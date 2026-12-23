@@ -1,0 +1,14 @@
+# Root files and docs only. backend/ and frontend/ are separate projects with their own Prettier.
+backend/
+frontend/
+yarn.lock
+.yarn/
+docs/capabilities/*/
+openspec/changes/archive/
+# Living specs, written by make spec-archive. Prettier turns __tests__ in a scenario name into
+# **tests**, and then no scenario test matches the name.
+openspec/specs/
+# Codex copies of .claude/, written by make factory-sync.
+.agents/
+# Vendored skills: byte for byte as skills-lock.json says; formatting would break the hashes.
+.claude/skills/shadcn/

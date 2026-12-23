@@ -1,0 +1,689 @@
+# API contract between backend and frontend. Source of truth.
+# Only slice-architect changes this file, during planning (before Gate 1).
+# Every exchange that a backend test sends through createTestApp is checked against it, and a
+# full run of the API scenario tests fails when no test produces a documented status of an
+# operation (test-support/contract.ts, ADR-0010).
+# The routes /test-transactions and the request header X-Test-Transaction are outside this
+# contract: they exist only on a backend with TEST_TRANSACTIONS on (the test stack), and the
+# frontend never calls them (ADR-0014, slice 17-fixtures-test-transactions).
+# The frontend client is generated from it with orval (make fe-api).
+# Every schema property has a realistic `example` that matches its schema (TC-API-03): the MSW
+# mocks answer with it and /api-doc shows it. Every error response used by an operation has an
+# `example` of its own error in its application/problem+json content: otherwise /api-doc builds the
+# body from the Problem property examples, which describe a 404. make be-check enforces both
+# (test-support/contract.ts).
+openapi: 3.1.0
+info:
+  title: ai-project-factory API
+  version: 0.1.0
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [health]
+      summary: Service and database health
+      responses:
+        "200":
+          description: Service and database are up
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: "The database is not reachable. Code: `database_unavailable`."
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                type: about:blank
+                title: Service Unavailable
+                status: 503
+                detail: Database is not reachable
+                instance: /health
+                code: database_unavailable
+  /api/auth/sign-up:
+    post:
+      operationId: signUp
+      tags: [auth]
+      summary: Register a guest and send a confirmation email
+      description: |
+        Creates an unconfirmed user with the role `user` and sends an email with the link
+        `FRONTEND_URL/sign-up/complete/{token}`, valid 7 days. The response waits until the mail
+        server has accepted the email. If the email cannot be sent, the user stays created and
+        the answer is 503 `email_not_sent`; the client then asks for the email again through
+        `POST /api/auth/sign-up/resend`. The email is stored lower-cased; first and last names
+        are stored trimmed. Rate limited per IP: 30 requests per 15 minutes (every request
+        counts), set by `SIGN_UP_RATE_LIMIT`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SignUpRequest"
+            example:
+              firstName: Ada
+              lastName: Lovelace
+              email: ada@example.com
+              password: "Engine#1843"
+      responses:
+        "204":
+          description: User created; the confirmation email was sent
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "403":
+          $ref: "#/components/responses/AccountBlocked"
+        "409":
+          description: "The email is already taken. Code: `email_taken`."
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                type: about:blank
+                title: Conflict
+                status: 409
+                detail: This email is already registered
+                instance: /api/auth/sign-up
+                code: email_taken
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          $ref: "#/components/responses/EmailNotSent"
+  /api/auth/sign-up/resend:
+    post:
+      operationId: resendConfirmationEmail
+      tags: [auth]
+      summary: Send a new confirmation email to an email that is not confirmed yet
+      description: |
+        Public. Answers 204 for every valid body, so the answer never tells whether the email is
+        registered or confirmed. The email is compared lower-cased. For a user with this email
+        whose email is not confirmed yet, it creates a new link
+        `FRONTEND_URL/sign-up/complete/{token}`, valid 7 days, which revokes every earlier link
+        of the user, and hands the email to the mail server in the background: the response
+        does not wait, and a failure to send is only logged. For an unknown or a confirmed
+        email it sends nothing. Rate limited per IP: 30 requests per 15 minutes (every request
+        counts, apart from the sign-up limit), set by `SIGN_UP_RESEND_RATE_LIMIT`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResendConfirmationRequest"
+            example:
+              email: ada@example.com
+      responses:
+        "204":
+          description: Request accepted; if the email waits for confirmation, a new confirmation email was handed to the mail server
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "403":
+          $ref: "#/components/responses/AccountBlocked"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /api/auth/sign-up/complete/{token}:
+    post:
+      operationId: completeSignUp
+      tags: [auth]
+      summary: Confirm the email with the token from the link and log the user in
+      description: |
+        Marks the email as confirmed, deletes every sign-up token of the user and opens a session
+        without rememberMe (the refresh cookie lives 12 hours). No request body. A token is
+        single-use and valid 7 days; each new confirmation email of the user revokes the earlier
+        tokens. The token is checked first: an invalid token gives 404 also for a blocked user.
+        A valid token of a blocked user gives 403 `account_blocked` and changes nothing: the
+        token stays valid, the email stays unconfirmed and no cookie is set.
+      parameters:
+        - $ref: "#/components/parameters/EmailToken"
+      responses:
+        "200":
+          description: Email confirmed; the user is logged in
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SetRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSession"
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "403":
+          description: |
+            The user of the valid token is blocked, or the request carries a valid access JWT of
+            a blocked user (see `AccountBlocked`). Nothing changes. Code: `account_blocked`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                type: about:blank
+                title: Forbidden
+                status: 403
+                detail: Your account is blocked
+                instance: /api/auth/sign-up/complete/q3Jx0Vv9dR2kZbP7mWcL1sYtH8nE4fUaG6oKiB5rDwM
+                code: account_blocked
+        "404":
+          description: "The token does not exist, is expired, was already used or was revoked by a newer confirmation email. Code: `not_found`."
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                type: about:blank
+                title: Not Found
+                status: 404
+                detail: The link is invalid, expired or already used
+                instance: /api/auth/sign-up/complete/q3Jx0Vv9dR2kZbP7mWcL1sYtH8nE4fUaG6oKiB5rDwM
+                code: not_found
+  /api/auth/login:
+    post:
+      operationId: login
+      tags: [auth]
+      summary: Log in with email and password
+      description: |
+        Returns an access JWT (15 minutes) and sets the refresh cookie: 12 hours, or 1 year when
+        `rememberMe` is true. The email is compared lower-cased. The password is checked first;
+        then a blocked account gives `user_blocked`; then an unconfirmed email gives
+        `user_email_unverified` and a new confirmation email is sent in the background, which
+        revokes the previous link; a failure to send it is only logged.
+        Rate limited: 5 failed attempts per 5 minutes per email and IP, and 50 failed attempts
+        per 15 minutes per IP. A successful login does not count.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Logged in
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SetRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSession"
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "401":
+          description: |
+            Login refused. Codes: `invalid_credentials` (unknown email or wrong password),
+            `user_blocked`, `user_email_unverified` (a new confirmation email was sent).
+            The account status is read after the user row is locked, so a block or a
+            confirmation that commits while the login waits decides the answer.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                type: about:blank
+                title: Unauthorized
+                status: 401
+                detail: Invalid email or password
+                instance: /api/auth/login
+                code: invalid_credentials
+        "403":
+          $ref: "#/components/responses/AccountBlocked"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /api/auth/refresh:
+    post:
+      operationId: refreshSession
+      tags: [auth]
+      summary: Rotate the refresh cookie and get a new access JWT
+      description: |
+        Reads only the `refresh_token` cookie. The request must have `Content-Type: application/json`
+        (the body is empty or `{}`). The web app and the API share one origin and the API answers
+        no CORS, so a page of another origin cannot read the response. A request with an `Origin`
+        header outside the allowlist is refused; a request without `Origin` is allowed.
+        Each call revokes the presented token and sets a new token of the same family; the family
+        keeps its absolute expiry from login. Presenting a revoked token revokes the whole family.
+        A valid token of a blocked user gives 401 `user_blocked` and revokes every refresh token
+        of the user, in every family. Every 401 also clears the cookie.
+      security:
+        - refreshCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmptyBody"
+      responses:
+        "200":
+          description: Session refreshed
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SetRefreshCookie"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSession"
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "401":
+          description: |
+            No valid session. Codes: `missing_refresh_token` (no cookie), `invalid_refresh_token`
+            (unknown, expired or revoked token), `user_blocked` (every refresh token of the user
+            is revoked).
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearRefreshCookie"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              example:
+                type: about:blank
+                title: Unauthorized
+                status: 401
+                detail: Refresh token is invalid
+                instance: /api/auth/refresh
+                code: invalid_refresh_token
+        "403":
+          $ref: "#/components/responses/OriginNotAllowedOrAccountBlocked"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+  /api/auth/logout:
+    post:
+      operationId: logout
+      tags: [auth]
+      summary: Revoke the refresh token family and clear the cookie
+      description: |
+        Idempotent: answers 204 with a valid, an unknown or no cookie. The same `Content-Type`
+        and `Origin` rules as for refresh apply.
+      security:
+        - refreshCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmptyBody"
+      responses:
+        "204":
+          description: Logged out; the cookie is cleared
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/ClearRefreshCookie"
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "403":
+          $ref: "#/components/responses/OriginNotAllowedOrAccountBlocked"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+  /api/users/check-email:
+    get:
+      operationId: checkEmail
+      tags: [users]
+      summary: Tell whether an email is already registered
+      description: |
+        Public. The email is compared lower-cased. Confirmed and unconfirmed users both count.
+        Rate limited per IP: 60 requests per minute (every request counts), set by
+        `CHECK_EMAIL_RATE_LIMIT`.
+      parameters:
+        - name: email
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Email"
+      responses:
+        "200":
+          description: Lookup result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckEmailResponse"
+        "400":
+          $ref: "#/components/responses/ValidationProblem"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+  /api/users/me:
+    get:
+      operationId: getCurrentUser
+      tags: [users]
+      summary: The authenticated user
+      description: |
+        Protected by the access JWT. If the user of the token no longer exists, the answer is 401
+        `invalid_token`. The `blocked` flag is not checked here: an access JWT issued before the
+        user was blocked keeps working until it expires, at most 15 minutes.
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The user of the access JWT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access JWT (EdDSA, 15 minutes) in the header `Authorization: Bearer <token>`.
+        On every POST, PUT, PATCH and DELETE under `/api`, public operations included, a valid
+        access JWT of a blocked user gives 403 `account_blocked` (see the response `AccountBlocked`).
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token
+      description: Opaque refresh token. HttpOnly, Secure, SameSite=Strict, Path=/api/auth, host-only.
+  parameters:
+    EmailToken:
+      name: token
+      in: path
+      required: true
+      description: Email token from the link, 32 random bytes in base64url without padding (43 characters).
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{43}$"
+        example: q3Jx0Vv9dR2kZbP7mWcL1sYtH8nE4fUaG6oKiB5rDwM
+  headers:
+    SetRefreshCookie:
+      description: |
+        `refresh_token=<opaque>; Max-Age=<remaining seconds>; Path=/api/auth; HttpOnly; Secure; SameSite=Strict`.
+        Host-only: no Domain attribute.
+      schema:
+        type: string
+    ClearRefreshCookie:
+      description: "`refresh_token=; Max-Age=0; Path=/api/auth; HttpOnly; Secure; SameSite=Strict`."
+      schema:
+        type: string
+  schemas:
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
+    Email:
+      description: Compared and stored lower-cased.
+      type: string
+      format: email
+      maxLength: 180
+      example: ada@example.com
+    Password:
+      description: |
+        8 to 255 characters with a digit, a lower-case letter (a-z), an upper-case letter (A-Z)
+        and a special character (any character that is not an ASCII letter or digit).
+      type: string
+      minLength: 8
+      maxLength: 255
+      pattern: '^(?=[\s\S]*[0-9])(?=[\s\S]*[a-z])(?=[\s\S]*[A-Z])(?=[\s\S]*[^A-Za-z0-9])[\s\S]*$'
+      example: "Engine#1843"
+    PersonName:
+      description: At most 100 characters and at least one non-space character. Stored trimmed.
+      type: string
+      maxLength: 100
+      pattern: '\S'
+      example: Ada
+    Role:
+      type: string
+      enum: [user, admin]
+      example: user
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, email, firstName, lastName, roles]
+      properties:
+        id:
+          type: integer
+          example: 42
+        email:
+          $ref: "#/components/schemas/Email"
+        firstName:
+          type: string
+          example: Ada
+        lastName:
+          type: string
+          example: Lovelace
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/Role"
+          example: [user]
+    AuthSession:
+      type: object
+      additionalProperties: false
+      required: [accessToken, user]
+      properties:
+        accessToken:
+          description: Access JWT, EdDSA, header `kid`, claims `sub` (user id), `roles`, `iat`, `exp` (15 minutes), `jti`.
+          type: string
+          example: eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6IldxM25ZdDhSazJMZlYwc0pjN0hkNVBiWG00R2FaZTlUdU4xb1FpNkVsU3cifQ.eyJzdWIiOiI0MiIsInJvbGVzIjpbInVzZXIiXSwiaWF0IjoxNzk2MDgzMjAwLCJleHAiOjE3OTYwODQxMDAsImp0aSI6IjVmMGMzYjJhIn0.3q8XlB0vKcN7dR2wYp5sJf1hTm9uGz4aLe6iQo0kVx8nWb3yHr7tEj2gUc5DMs1FPa9ZqA4lOv6IKw0SdN8hBg
+        user:
+          $ref: "#/components/schemas/User"
+    SignUpRequest:
+      type: object
+      additionalProperties: false
+      required: [firstName, lastName, email, password]
+      properties:
+        firstName:
+          $ref: "#/components/schemas/PersonName"
+        lastName:
+          $ref: "#/components/schemas/PersonName"
+        email:
+          $ref: "#/components/schemas/Email"
+        password:
+          $ref: "#/components/schemas/Password"
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          $ref: "#/components/schemas/Email"
+        password:
+          type: string
+          minLength: 1
+          maxLength: 255
+          example: "Engine#1843"
+        rememberMe:
+          type: boolean
+          default: false
+          example: true
+    ResendConfirmationRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          $ref: "#/components/schemas/Email"
+    EmptyBody:
+      description: No fields. Send `{}`.
+      type: object
+      additionalProperties: false
+    CheckEmailResponse:
+      type: object
+      additionalProperties: false
+      required: [exists]
+      properties:
+        exists:
+          type: boolean
+          example: false
+    Problem:
+      description: RFC 9457 Problem Details. `code` is a stable snake_case error code.
+      type: object
+      required: [type, title, status, detail, instance, code]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+          example: Not Found
+        status:
+          type: integer
+          example: 404
+        detail:
+          type: string
+          example: Route GET /api/unknown does not exist
+        instance:
+          type: string
+          example: /api/unknown
+        code:
+          type: string
+          example: not_found
+    ValidationIssue:
+      type: object
+      additionalProperties: false
+      required: [location, path, message]
+      properties:
+        location:
+          type: string
+          enum: [params, query, body]
+          example: body
+        path:
+          type: string
+          example: email
+        message:
+          type: string
+          example: Invalid email address
+    ValidationProblem:
+      allOf:
+        - $ref: "#/components/schemas/Problem"
+        - type: object
+          required: [issues]
+          properties:
+            issues:
+              type: array
+              items:
+                $ref: "#/components/schemas/ValidationIssue"
+              example:
+                - location: body
+                  path: email
+                  message: Invalid email address
+  responses:
+    ValidationProblem:
+      description: "Request validation failed. Code: `validation_failed`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ValidationProblem"
+          example:
+            type: about:blank
+            title: Bad Request
+            status: 400
+            detail: Request validation failed
+            instance: /api/auth/sign-up
+            code: validation_failed
+            issues:
+              - location: body
+                path: email
+                message: Invalid email address
+    TooManyRequests:
+      description: "Rate limit exceeded. Code: `too_many_requests`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Too Many Requests
+            status: 429
+            detail: Too many requests. Try again later.
+            instance: /api/auth/login
+            code: too_many_requests
+    Unauthenticated:
+      description: "Missing or bad access JWT. Codes: `missing_token`, `invalid_token`, `expired_token`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Unauthorized
+            status: 401
+            detail: Bearer access token is required
+            instance: /api/users/me
+            code: missing_token
+    AccountBlocked:
+      description: |
+        The request carries in `Authorization: Bearer` a valid access JWT of a blocked user.
+        Every POST, PUT, PATCH and DELETE under `/api` answers so, public operations included,
+        from the moment the user is blocked. A missing, invalid or expired access JWT is not
+        checked. Nothing changes, and the refresh tokens of the user stay valid.
+        Code: `account_blocked`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Forbidden
+            status: 403
+            detail: Your account is blocked
+            instance: /api/auth/sign-up/resend
+            code: account_blocked
+    OriginNotAllowedOrAccountBlocked:
+      description: |
+        Codes: `origin_not_allowed` (the `Origin` header is not in the allowlist; checked
+        first), `account_blocked` (a valid access JWT of a blocked user in `Authorization`, see
+        `AccountBlocked`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Forbidden
+            status: 403
+            detail: Origin is not allowed
+            instance: /api/auth/refresh
+            code: origin_not_allowed
+    UnsupportedMediaType:
+      description: "`Content-Type` is not `application/json`. Code: `unsupported_media_type`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Unsupported Media Type
+            status: 415
+            detail: Content-Type must be application/json
+            instance: /api/auth/refresh
+            code: unsupported_media_type
+    EmailNotSent:
+      description: "The email could not be handed to the mail server. Code: `email_not_sent`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Service Unavailable
+            status: 503
+            detail: The confirmation email could not be sent
+            instance: /api/auth/sign-up
+            code: email_not_sent
+    PayloadTooLarge:
+      description: "The request body is over 100 KB (102400 bytes). Code: `payload_too_large`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: about:blank
+            title: Payload Too Large
+            status: 413
+            detail: Request body is too large
+            instance: /api/auth/sign-up
+            code: payload_too_large

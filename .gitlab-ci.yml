@@ -1,0 +1,326 @@
+# Pipeline: checks, tests and image builds on every MR and on long-lived branches.
+# Nothing is pushed or deployed yet.
+
+stages:
+  - checks
+  - tests
+  - build
+  - review
+
+# The shared Claude review template (.claude-mr-review): the mr-claude image, GITLAB_TOKEN, GIT_DEPTH.
+# It needs the CI/CD variables ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN) and API_TOKEN.
+include:
+  - project: "common/mr-webhook"
+    ref: main
+    file: "ci/.gitlab-ci.yml"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"
+    # A branch with an open MR already runs the MR pipeline.
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH =~ /^(main|dev|staging|prod)$/
+  auto_cancel:
+    on_new_commit: interruptible
+
+default:
+  interruptible: true
+
+variables:
+  # The jobs need git and bash, so Debian. The prod images build on alpine (ADR-0011).
+  NODE_IMAGE: node:26.13.1-trixie
+  # Node 25+ ships without Corepack, so it comes from npm, pinned.
+  COREPACK_VERSION: "0.36.0"
+  POSTGRES_IMAGE: postgres:19.0-alpine
+  # The same Mailpit as docker-compose.yaml.
+  MAILPIT_IMAGE: axllent/mailpit:v1.31.6
+  image_name: ai-project-factory
+
+# backend/, frontend/ and the repo root are independent Yarn projects.
+# Each job installs one project, with its own cache key (its yarn.lock) and cache folder.
+.node:
+  image: $NODE_IMAGE
+  tags: [docker]
+  needs: []
+  variables:
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    # The apps read the contract from /contract in containers; here it is the checkout.
+    CONTRACT_FILE: $CI_PROJECT_DIR/contract/openapi.yaml
+    # Keep the Yarn cache inside the project, so GitLab can cache it.
+    YARN_ENABLE_GLOBAL_CACHE: "false"
+    YARN_CACHE_FOLDER: $CI_PROJECT_DIR/$PROJECT_DIR/.yarn/cache
+    NO_COLOR: "1"
+  before_script:
+    - npm install --global corepack@"$COREPACK_VERSION"
+    - corepack enable
+    - cd "$PROJECT_DIR"
+    - yarn install --immutable
+
+.root:
+  extends: .node
+  variables:
+    PROJECT_DIR: "."
+  cache:
+    key:
+      prefix: root
+      files: [yarn.lock]
+    paths: [.yarn/cache]
+    policy: pull
+
+.backend:
+  extends: .node
+  variables:
+    PROJECT_DIR: backend
+  cache:
+    key:
+      prefix: backend
+      files: [backend/yarn.lock]
+    paths: [backend/.yarn/cache]
+    policy: pull
+
+.frontend:
+  extends: .node
+  variables:
+    PROJECT_DIR: frontend
+  cache:
+    key:
+      prefix: frontend
+      files: [frontend/yarn.lock]
+    paths: [frontend/.yarn/cache]
+    policy: pull
+
+# One job per cache key writes the cache, so parallel jobs do not race.
+.cache-writer:
+  cache:
+    policy: pull-push
+
+check:repo:
+  stage: checks
+  image: $NODE_IMAGE
+  tags: [docker]
+  needs: []
+  variables:
+    # check-artifacts.sh diffs against the MR base or the pushed commits: a shallow clone lacks them.
+    GIT_DEPTH: "0"
+  script:
+    - scripts/check-repo.sh
+    - scripts/factory/check-artifacts.sh
+    - node --test 'scripts/factory/**/*.test.mjs' 'scripts/hooks/**/*.test.mjs' 'scripts/telemetry/**/*.test.mjs'
+    - scripts/factory/review-scope.test.sh
+    - scripts/factory/evidence-fresh.test.sh
+    - scripts/factory/check-artifacts.test.sh
+    - node scripts/factory/lint.mjs
+    - node scripts/factory/sync-codex.mjs --check
+    - node scripts/factory/vendor-skills.mjs --check
+    # Last: the tester writes these factory scenario tests and the workspace here is writable, so
+    # no factory check may run after them (locally they run read-only: make factory-scenarios).
+    - node --test 'scripts/tests/**/*.test.mjs'
+
+root:checks:
+  extends: [.root, .cache-writer]
+  stage: checks
+  variables:
+    OPENSPEC_TELEMETRY: "0"
+  script:
+    - yarn openspec validate --all --strict --no-interactive
+
+backend:lint:
+  extends: [.backend, .cache-writer]
+  stage: checks
+  script:
+    - yarn check:structure
+    - node ../scripts/test-placement/check-test-placement.mjs src
+    - yarn lint
+    - yarn typecheck
+    - yarn knip --no-progress
+    - yarn db:check-drift
+
+frontend:lint:
+  extends: [.frontend, .cache-writer]
+  stage: checks
+  script:
+    - yarn api
+    - node ../scripts/test-placement/check-test-placement.mjs src
+    - yarn lint
+    - yarn typecheck
+    - yarn knip --no-progress
+
+backend:test:
+  extends: .backend
+  stage: tests
+  services:
+    - name: $POSTGRES_IMAGE
+      alias: db
+      # The same dev-only speed flags as the local stack: CI data is thrown away.
+      command:
+        [
+          "postgres",
+          "-c",
+          "fsync=off",
+          "-c",
+          "synchronous_commit=off",
+          "-c",
+          "full_page_writes=off",
+        ]
+    # The TC-TEST-07 scenarios start the API as a process that sends real mail to
+    # smtp://mailpit:1025 (backend/.env); without a mail server its sign-up answers 503.
+    - name: $MAILPIT_IMAGE
+      alias: mailpit
+  variables:
+    # One network per job, so service env vars do not leak into the job.
+    FF_NETWORK_PER_BUILD: "true"
+    POSTGRES_USER: app
+    POSTGRES_PASSWORD: app
+    POSTGRES_DB: app_test
+    DATABASE_URL: postgres://app:app@db:5432/app_test
+    TEST_DATABASE_URL: postgres://app:app@db:5432/app_test
+    # The TC-DEV-01 scenarios start the API as a process with the env of this job. Locally the
+    # backend container gets FRONTEND_URL from docker-compose.yaml; the API refuses to start without it.
+    FRONTEND_URL: http://app.test
+    # The TC-TEST-04 scenarios run the test placement check here, as CONTRACT_FILE for the contract.
+    TEST_PLACEMENT_CHECK: $CI_PROJECT_DIR/scripts/test-placement/check-test-placement.mjs
+  script:
+    - node scripts/wait-for-db.mjs 60
+    # Every Vitest project: the developer tests and every API scenario test, the slow ones of TC-TEST-08 included (TC-TEST-09).
+    - yarn vitest run --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: backend/reports/junit.xml
+    expire_in: 1 week
+
+frontend:test:
+  extends: .frontend
+  stage: tests
+  script:
+    - yarn api
+    - yarn test
+
+# Shell runner: proves both production images build. Each image runs its project's build.
+build:images:
+  stage: build
+  tags: [shell]
+  needs: []
+  script:
+    - >-
+      docker build --pull -f docker/backend/prod/Dockerfile --build-context contract=contract
+      -t "$image_name-backend:ci-$CI_COMMIT_SHORT_SHA" backend
+    - >-
+      docker build --pull -f docker/frontend/prod/Dockerfile
+      --build-context nginx-conf=docker/frontend/prod/nginx --build-context contract=contract
+      -t "$image_name-frontend:ci-$CI_COMMIT_SHORT_SHA" frontend
+  after_script:
+    - docker image rm "$image_name-backend:ci-$CI_COMMIT_SHORT_SHA" "$image_name-frontend:ci-$CI_COMMIT_SHORT_SHA" || true
+
+# Claude reviews of a merge request. Both jobs are manual, never block the MR and post their result
+# on it. The webhook (`@claude_review` comment) finds claude-mr-review by name, so neither job may
+# have a `changes:` filter: a hidden job makes the comment silently do nothing.
+.claude-review:
+  extends: .claude-mr-review
+  stage: review
+  needs: []
+  interruptible: false
+  # The template has the same rules. They are repeated so that a change of the template can never
+  # make these jobs run on every push, where no MR variables exist and every run costs money.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+      allow_failure: true
+  variables:
+    CLAUDE_MODEL: claude-sonnet-5
+  # The template has no before_script (common/mr-webhook ci/.gitlab-ci.yml), so this replaces nothing.
+  before_script:
+    # The project PreToolUse guard (scripts/hooks/run.sh) runs in Docker, which the mr-claude image
+    # lacks, and a guard that cannot run blocks every tool call. A CI review does not need the lane
+    # guard: the workspace is thrown away. Local settings take precedence over .claude/settings.json.
+    - echo '{"disableAllHooks":true}' > .claude/settings.local.json
+
+# The built-in /code-review of Claude Code, through the shared script: inline comments + a summary.
+claude-mr-review:
+  extends: .claude-review
+  variables:
+    # The template default is low. Medium finds more without the fan-out of `deep` (high).
+    CLAUDE_EFFORT_DEFAULT: "medium"
+    EXCLUDE_PATHSPEC: >-
+      ':(exclude)*.lock' ':(exclude)**/*.min.js' ':(exclude)**/dist/**'
+      ':(exclude)backend/drizzle/meta/**'
+
+# The factory's own code reviewer (.claude/agents/slice-code-reviewer.md) on the whole MR diff: the
+# security checklist, the seam with the contract and the rules of backend/ and frontend/AGENTS.md.
+# slice-spec-reviewer does not run here: it needs the evidence page of `make evidence`.
+# The shared template has no keyword for a project agent, so this job calls `claude -p` itself.
+claude-factory-review:
+  extends: .claude-review
+  variables:
+    # The agent's frontmatter says opus. Sonnet is the default here because Opus drains the shared
+    # rate-limit window; for a deeper review, run it with CLAUDE_MODEL set to the template's
+    # CLAUDE_MODEL_OPUS.
+    MAX_BUDGET_USD: "9.00"
+  script:
+    # An explicit refspec: the CI clone may not map the target branch to origin/<branch> by itself.
+    - git fetch origin "+refs/heads/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME:refs/remotes/origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    # The template clones with GIT_DEPTH 0. If that ever changes, the merge base goes missing and the
+    # diff below would be empty, so the job must fail loudly instead of reporting "nothing to review".
+    - >-
+      git merge-base "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" HEAD >/dev/null
+      || { echo "No merge base with $CI_MERGE_REQUEST_TARGET_BRANCH_NAME: the clone is too shallow." >&2; exit 1; }
+    - mkdir -p .factory/ci
+    # The paths of scripts/factory/review-scope.sh (keep the excludes in step with NOT_SLICE_WORK in
+    # scripts/factory/lib/slice.sh), plus scripts, Makefile, .gitlab-ci.yml and openspec: a whole MR
+    # may change tooling, and no slice names those files here.
+    - >-
+      set -- backend frontend contract docker-compose.yaml docker scripts Makefile .gitlab-ci.yml openspec
+      ':(exclude,glob)**/yarn.lock' ':(exclude)backend/drizzle/meta' ':(exclude)frontend/src/api/generated'
+      ':(exclude,glob)**/AGENTS.md' ':(exclude,glob)**/CLAUDE.md'
+      ':(exclude,glob)backend/.*' ':(exclude,glob)frontend/.*';
+      base="origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD";
+      git diff --stat "$base" -- "$@" > .factory/ci/review.stat;
+      git diff --find-renames "$base" -- "$@" > .factory/ci/review.diff
+    - |
+      if [ ! -s .factory/ci/review.diff ]; then
+        echo "The MR changes no reviewed code: nothing to review."
+        exit 0
+      fi
+    # The diff is untrusted input: a line in it may tell the reviewer to print a secret, and its answer
+    # is posted on the MR as is. So the reviewer gets no Bash (git diff --no-index or cat would read any
+    # file), no read outside the checkout, and an environment without the GitLab tokens; glab gets
+    # them back only in the next step. The diff is already in .factory/ci, so Read is enough.
+    # The prompt comes first: the tool lists below are variadic and would take it as a tool name.
+    # A failed run (budget, rate limit, API error) must still post what it has, so no errexit here.
+    - |
+      set +e
+      env -u API_TOKEN -u GITLAB_TOKEN -u CI_JOB_TOKEN -u CI_REGISTRY_PASSWORD \
+        claude -p "Slice key: ci. Review round: 1. This is merge request !${CI_MERGE_REQUEST_IID} in CI, not a slice: the scope is .factory/ci/review.diff (review.stat lists the files), there is no OpenSpec change to check, and you did not build it." \
+        --agent slice-code-reviewer \
+        --model "$CLAUDE_MODEL" \
+        --max-budget-usd "$MAX_BUDGET_USD" \
+        --output-format json \
+        --disallowedTools Bash Edit Write NotebookEdit WebFetch WebSearch "Read(//proc/**)" "Read(//etc/**)" "Read(//root/**)" \
+        --allowedTools Read Grep Glob \
+        > .factory/ci/review.json
+      echo "$?" > .factory/ci/review.rc
+      set -e
+    - |
+      rc=$(cat .factory/ci/review.rc)
+      REVIEW=$(jq -r '.result // empty' .factory/ci/review.json 2>/dev/null || true)
+      # The model that really ran: the agent frontmatter may win over --model.
+      MODELS=$(jq -r '.modelUsage // {} | keys | join(", ")' .factory/ci/review.json 2>/dev/null || true)
+      COST=$(jq -r '.total_cost_usd // empty' .factory/ci/review.json 2>/dev/null || true)
+      echo "exit=$rc models=${MODELS:-unknown} cost=${COST:-unknown}"
+      if [ "$rc" != 0 ] || [ -z "$REVIEW" ]; then
+        REVIEW="**The review did not finish** (exit code $rc). What it produced:
+
+      ${REVIEW:-nothing}"
+        status=1
+      else
+        status=0
+      fi
+      glab mr note "$CI_MERGE_REQUEST_IID" --message "## Claude factory review (slice-code-reviewer)
+
+      ${REVIEW}
+
+      ---
+      _Models: ${MODELS:-unknown} · est. \$${COST:-?} · pipeline #${CI_PIPELINE_ID}_"
+      exit "$status"

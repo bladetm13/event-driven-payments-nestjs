@@ -1,0 +1,10 @@
+node_modules/
+dist/
+/test-results/
+/playwright-report/
+/src/api/generated/
+# Runtime config, made from env.json.sample by make. It may hold your personal values.
+/public/env.json
+/.yarn/*
+!/.yarn/patches/
+!/.yarn/releases/

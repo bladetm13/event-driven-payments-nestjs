@@ -1,0 +1,219 @@
+# Local development stack. Run it through make: make passes the root env files to compose.
+# Host ports come from the root .env. If a port is taken on your machine, set it in the root
+# .env.local (gitignored). The defaults after :- keep a bare `docker compose` working.
+
+x-db-env: &db-env
+  POSTGRES_USER: app
+  POSTGRES_PASSWORD: app
+  POSTGRES_DB: app
+
+# Settings shared by the backend and frontend containers.
+# Each app is an independent project: its container mounts only its own folder at /app
+# and builds its own image, so backend and frontend may use different Node versions.
+# The dev image copies nothing: the build context is its Docker folder, not the app folder.
+x-node: &node
+  init: true
+  working_dir: /app
+  restart: unless-stopped
+
+services:
+  backend:
+    <<: *node
+    build:
+      context: ./docker/backend/local
+      args:
+        uid: ${DOCKER_UID:-1000}
+    volumes:
+      - ./backend:/app
+      # The API contract is shared by both apps and belongs to neither: read-only at /contract.
+      - ./contract:/contract:ro
+      # The test placement check of both layers lives at the repo root (ADR-0012, TC-TEST-04).
+      - ./scripts/test-placement:/test-placement:ro
+      - backend-yarn-cache:/home/node/.yarn
+      - backend-node-cache:/home/node/.cache
+    command: ["yarn", "dev"]
+    # The API reads its settings from backend/.env and backend/.env.local (personal values).
+    # Only values that depend on the root .env (host ports, the edge domain) stay here.
+    environment:
+      # Base of the links in emails: the app behind the edge. make builds EDGE_URL (Makefile).
+      FRONTEND_URL: ${EDGE_URL:-http://${EDGE_DOMAIN}}
+      # Browser origins besides FRONTEND_URL: the Vite port on the host, and the app behind the edge.
+      CORS_ORIGINS: >-
+        http://localhost:${FRONTEND_PORT:-55103},
+        http://${EDGE_DOMAIN},https://${EDGE_DOMAIN},
+        http://${EDGE_DOMAIN}:${EDGE_HTTP_PORT:-80},https://${EDGE_DOMAIN}:${EDGE_HTTPS_PORT:-443}
+    ports:
+      - "${BACKEND_PORT:-55100}:3000"
+    # Healthy once the API answers /health, as in the prod image. In the container the API always
+    # listens on 3000: the port mapping above expects it.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+      start_interval: 1s
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+
+  frontend:
+    <<: *node
+    build:
+      context: ./docker/frontend/local
+      args:
+        uid: ${DOCKER_UID:-1000}
+    volumes:
+      - ./frontend:/app
+      - ./contract:/contract:ro
+      - ./scripts/test-placement:/test-placement:ro
+      - frontend-yarn-cache:/home/node/.yarn
+      - frontend-node-cache:/home/node/.cache
+    command: ["yarn", "dev"]
+    environment:
+      API_PROXY_TARGET: http://backend:3000
+    ports:
+      - "${FRONTEND_PORT:-55103}:5173"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:5173/').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+      start_interval: 1s
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  db:
+    image: postgres:19.0-alpine
+    environment:
+      <<: *db-env
+    # Local dev stack only: trade durability for speed, so tests and scenarios write faster.
+    # A crash may lose the last transactions. Never use these flags in production.
+    command:
+      ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+    ports:
+      - "${DB_PORT:-55101}:5432"
+    volumes:
+      # From PostgreSQL 18 the image keeps its data in /var/lib/postgresql/<major>/docker.
+      - db-data:/var/lib/postgresql
+      # PostgreSQL runs these scripts only when it creates the db-data volume.
+      # If you change a script, run `make clean` (it deletes the data), then `make install`.
+      - ./docker/db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Over TCP: while the init scripts run, the temporary server listens only on the socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "app"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  adminer:
+    image: adminer:5.5.1
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    ports:
+      - "${ADMINER_PORT:-55102}:8080"
+    # The image has PHP and no curl or wget.
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080') ? 0 : 1);"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_interval: 1s
+    # Adminer connects to the database only when you log in, so a started one is enough.
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  # One domain for every service: <domain>, mail.<domain>, db.<domain>, on HTTP and HTTPS.
+  edge:
+    build: docker/edge
+    environment:
+      EDGE_DOMAIN: ${EDGE_DOMAIN}
+      EDGE_HTTPS_PORT: ${EDGE_HTTPS_PORT:-443}
+      EDGE_UID: ${DOCKER_UID:-1000}
+      # envsubst replaces only these, so the $variables of nginx stay.
+      NGINX_ENVSUBST_FILTER: EDGE_
+    ports:
+      - "${EDGE_HTTP_PORT:-80}:80"
+      - "${EDGE_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./var/certs:/etc/nginx/certs
+      - ./docker/edge/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./docker/edge/proxy-headers.conf:/etc/nginx/proxy-headers.conf:ro
+    # Containers (Playwright) reach the vhosts by their names too.
+    networks:
+      default:
+        aliases:
+          - ${EDGE_DOMAIN}
+          - prod.${EDGE_DOMAIN}
+          - test.${EDGE_DOMAIN}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/edge-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      frontend:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+      adminer:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Catches every email sent in development. Web UI and HTTP API on host port MAILPIT_PORT.
+  mailpit:
+    image: axllent/mailpit:v1.31.6
+    ports:
+      - "${MAILPIT_PORT:-55104}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_interval: 1s
+    restart: unless-stopped
+
+  # Repo tools from the root package.json (Prettier for root files and docs, OpenSpec).
+  # Run only with `docker compose run --rm tools corepack yarn <command>`, as make does.
+  # /tmp is HOME: it is writable for any uid, and the volume keeps the Yarn and Corepack caches.
+  tools:
+    build: docker/tools
+    image: ai-project-factory-tools
+    profiles: [tools]
+    init: true
+    working_dir: /app
+    user: "${DOCKER_UID:-1000}"
+    environment:
+      HOME: /tmp
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      OPENSPEC_TELEMETRY: "0"
+    volumes:
+      - ./:/app
+      - tools-cache:/tmp
+
+volumes:
+  db-data:
+  backend-yarn-cache:
+  backend-node-cache:
+  frontend-yarn-cache:
+  frontend-node-cache:
+  tools-cache:
